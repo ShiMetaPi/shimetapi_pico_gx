@@ -73,11 +73,23 @@ rootfs_post:
 	@cp -f $(ROOTFS_OVERLAY_DIR)/etc/init.d/S40network   $(ROOTFS_PREFIX)/etc/init.d/S40network
 	@cp -f $(ROOTFS_OVERLAY_DIR)/etc/init.d/S50dropbear  $(ROOTFS_PREFIX)/etc/init.d/S50dropbear
 	@cp -f $(ROOTFS_OVERLAY_DIR)/etc/init.d/S80network   $(ROOTFS_PREFIX)/etc/init.d/S80network
+	@cp -f $(ROOTFS_OVERLAY_DIR)/etc/init.d/S96audio_unmute $(ROOTFS_PREFIX)/etc/init.d/S96audio_unmute
 	@cp -f $(ROOTFS_OVERLAY_DIR)/etc/init.d/S98sensor_power $(ROOTFS_PREFIX)/etc/init.d/S98sensor_power
 	@cp -f $(ROOTFS_OVERLAY_DIR)/etc/init.d/S99init      $(ROOTFS_PREFIX)/etc/init.d/S99init
 	@cp -f $(ROOTFS_OVERLAY_DIR)/etc/init.d/S99shimeta_ko $(ROOTFS_PREFIX)/etc/init.d/S99shimeta_ko
 	@cp -f $(ROOTFS_OVERLAY_DIR)/opt/ko/load             $(ROOTFS_PREFIX)/opt/ko/load
+	@# 音频 ko 升级 SPC030 -> SPC050（原厂 2026-05 构建；同芯片同 vermagic，
+	@# 用户态 libxmedia_audio.so 未变；SPC050 新增从 dts 读 u32 数组属性）。
+	@# xm_osal 必须同步升级：SPC050 的 xm_aio 依赖 osal_of_property_read_u32_index，
+	@# 旧 SPC030 xm_osal 不导出该符号 → aio insmod 失败 → ai/ao 连带不可用。
+	@# GK7206 版 xm_osal 相对旧版是纯增量（新增 14 个导出、删除 0 个），向后兼容。
+	@cp -f $(ROOTFS_OVERLAY_DIR)/opt/ko/xm_osal.ko $(ROOTFS_PREFIX)/opt/ko/xm_osal.ko
+	@cp -f $(ROOTFS_OVERLAY_DIR)/opt/ko/xm_aio.ko $(ROOTFS_PREFIX)/opt/ko/xm_aio.ko
+	@cp -f $(ROOTFS_OVERLAY_DIR)/opt/ko/xm_ai.ko  $(ROOTFS_PREFIX)/opt/ko/xm_ai.ko
+	@cp -f $(ROOTFS_OVERLAY_DIR)/opt/ko/xm_ao.ko  $(ROOTFS_PREFIX)/opt/ko/xm_ao.ko
+	@cp -f $(ROOTFS_OVERLAY_DIR)/opt/ko/xm_aenc.ko $(ROOTFS_PREFIX)/opt/ko/xm_aenc.ko
 	@chmod 755 $(ROOTFS_PREFIX)/etc/init.d/* $(ROOTFS_PREFIX)/opt/ko/load
+	@chmod 644 $(ROOTFS_PREFIX)/opt/ko/*.ko
 	@# 写 chip_type 让 S99init 派生加载参数（v11a/v12a/v11at 都能正确加载 ko）
 	@echo '$(CONFIG_XMEDIA_CHIP_TYPE)' > $(ROOTFS_PREFIX)/etc/chip_type
 	@chmod 644 $(ROOTFS_PREFIX)/etc/chip_type

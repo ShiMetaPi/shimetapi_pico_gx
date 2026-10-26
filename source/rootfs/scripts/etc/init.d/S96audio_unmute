@@ -1,0 +1,15 @@
+#!/bin/sh
+# PICO 板喇叭功放 SGM4890 的 /SD(shutdown) 脚 = GPIO6_0（全局编号 48，bank8脚: 6*8+0）。
+# pad 复用寄存器 iocfg_reg63 @ 0x100C004C，PIN_OUT 文档默认值 0x00001000 = func0 GPIO6_0。
+# 实测：上电后该 pad 被切成 0x00001019（func0x9 = LCD_DATA11），GPIO6_0 不生效，
+# 功放 /SD 悬空/被 LCD 数据线驱动 → sample_audio_ao 放音全程无声（codec 侧正常）。
+# 本脚本开机把 pad 切回 func0 并拉高解除功放静音（SGM4890 /SD 低有效）。
+[ "$1" = "start" ] || [ -z "$1" ] || exit 0
+
+xmmm 0x100C004C 0x00001000
+
+if [ ! -e /sys/class/gpio/gpio48 ]; then
+    echo 48 > /sys/class/gpio/export
+fi
+echo out > /sys/class/gpio/gpio48/direction
+echo 1 > /sys/class/gpio/gpio48/value

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <math.h>
 #include <unistd.h>
 #include <sys/types.h>
 #include <sys/stat.h>
@@ -57,6 +58,12 @@ static ai_vqe_attr_v2 ai_vqev2_attr;
 static ai_vqe_attr_v3 ai_vqev3_attr;
 static ai_vqe_attr_detect ai_detect_attr;
 static xmedia_u32 g_vqe_type;
+static xmedia_u32 g_input_mode_override = 0; /* 0=default, 1=single-ended, 2=differential */
+/* PICO 板 MIC1P(正极输入) 悬空、麦克风只接 MIC1N；codec 单声道默认取 MIC1P 那路，
+ * 录出来恒为数字静音。因此 ADC 路径下内部一律按 2 通道采集，录完自动抽左声道(声道0)。
+ * 用户不需要关心 channels 参数。 */
+static xmedia_u32 g_dev_channels = 1;   /* 实际采集的设备通道数(决定抽取步长) */
+static xmedia_bool g_extract_left = XMEDIA_FALSE;
 
 static xmedia_s32 cry_callback(xmedia_void *attr)
 {
@@ -237,6 +244,14 @@ static xmedia_s32 sample_ai_config_init(xmedia_void)
 
     sample_comm_ai_get_default_attr(g_ai_config.dev, &g_ai_config.dev_attr);
     g_ai_config.dev_attr.channels = g_user_input_args.channels;
+    /* PICO 板：MIC1P 悬空、mic 只接 MIC1N，codec 单声道默认取 MIC1P → 恒为数字静音。
+     * 所以 ADC 路径下一律按 2 通道采集（不管用户填 1 还是 2），录完再抽声道0。
+     * 其他 dev(I2S/PDM) 保持用户填的通道数。 */
+    if (g_ai_config.dev == XMEDIA_AI_DEV_ADC0) {
+        g_ai_config.dev_attr.channels = 2;
+        g_extract_left = XMEDIA_TRUE;
+    }
+    g_dev_channels = g_ai_config.dev_attr.channels;
     g_ai_config.dev_attr.sample_rate = g_user_input_args.sample_rate;
     g_ai_config.dev_attr.bit_depth = AUDIO_BIT_DEPTH_16;
     if (g_ai_config.dev_attr.sample_rate % AUDIO_SAMPLE_RATE_11025 == 0) {
@@ -245,6 +260,11 @@ static xmedia_s32 sample_ai_config_init(xmedia_void)
         g_ai_config.dev_attr.pcm_samples_per_frame = g_ai_config.dev_attr.sample_rate / 100;    // 10ms
     }
     g_ai_config.dev_attr.mode = g_user_input_args.workmode;
+    if (g_input_mode_override) {
+        g_ai_config.dev_attr.un_attr.adc_attr.mode = g_input_mode_override;
+    }
+    SAMPLE_AUDIO_DBG("adc analog_input_mode=%d (override=%d)\n",
+        g_ai_config.dev_attr.un_attr.adc_attr.mode, g_input_mode_override);
     g_ai_config.chn_attr.sample_rate = g_user_input_args.usr_sample_rate;
     g_ai_config.chn_attr.interleaved = XMEDIA_TRUE;
     if (g_ai_config.dev == XMEDIA_AI_DEV_PDM_I2S0) {
@@ -324,6 +344,113 @@ static xmedia_s32 sample_aenc_config_init(xmedia_void)
     }
 
     return XMEDIA_SUCCESS;
+}
+
+/*
+ * 录完的后处理：把多通道交织数据抽成单声道(声道0=麦克风)，并做静音自检。
+ * 结果直接写回 <outfile>（单声道，可直接给 sample_audio_ao 播），
+ * 原始多通道数据保留为 <outfile>_st.pcm。
+ */
+static xmedia_void postprocess_extract_left(const xmedia_char *infile)
+{
+    FILE *fin = NULL, *fout = NULL;
+    long fsize = 0;
+    xmedia_s16 *buf = NULL;           /* 分块缓冲，内存占用固定(8KB) */
+    const xmedia_s32 CHUNK = 4096;    /* 每块 4096 个 int16 */
+    const xmedia_s32 stride = (g_dev_channels >= 1) ? (xmedia_s32)g_dev_channels : 1;
+    xmedia_s32 got = 0, i;
+    xmedia_u64 total = 0;             /* 读入的 int16 总数 */
+    xmedia_u64 mono_cnt = 0;          /* 输出的单声道样本数 */
+    xmedia_s32 peak = 0;
+    double sumsq = 0.0;
+    xmedia_char stereo_name[256];
+
+    fin = fopen(infile, "rb");
+    if (fin == NULL) {
+        SAMPLE_AUDIO_DBG("[post] open %s failed\n", infile);
+        return;
+    }
+    fseek(fin, 0, SEEK_END);
+    fsize = ftell(fin);
+    fseek(fin, 0, SEEK_SET);
+    if (fsize < 4) {
+        fclose(fin);
+        SAMPLE_AUDIO_DBG("[post] %s too small (%ld bytes)\n", infile, fsize);
+        return;
+    }
+
+    buf = (xmedia_s16 *)malloc(CHUNK * sizeof(xmedia_s16));
+    if (buf == NULL) {
+        fclose(fin);
+        SAMPLE_AUDIO_DBG("[post] malloc failed\n");
+        return;
+    }
+
+    /* 原始多通道数据先另存，避免覆盖后无法再分析 */
+    snprintf(stereo_name, sizeof(stereo_name), "%s_st.pcm", infile);
+    if (rename(infile, stereo_name) != 0) {
+        /* 改名失败就退回 _L.pcm 方案 */
+        snprintf(stereo_name, sizeof(stereo_name), "%s_L.pcm", infile);
+        fseek(fin, 0, SEEK_SET);
+    } else {
+        fclose(fin);
+        fin = fopen(stereo_name, "rb");
+        if (fin == NULL) {
+            free(buf);
+            SAMPLE_AUDIO_DBG("[post] reopen %s failed\n", stereo_name);
+            return;
+        }
+    }
+
+    fout = fopen(infile, "wb");
+    if (fout == NULL) {
+        fclose(fin);
+        free(buf);
+        SAMPLE_AUDIO_DBG("[post] open %s failed\n", infile);
+        return;
+    }
+
+    /* 交织多通道 → 取声道0（流式处理，内存恒定） */
+    while ((got = fread(buf, sizeof(xmedia_s16), CHUNK, fin)) > 0) {
+        for (i = 0; i < got; i += stride) {
+            xmedia_s16 v = buf[i];
+            xmedia_s32 a = (v < 0) ? -(xmedia_s32)v : (xmedia_s32)v;
+            if (a > peak) peak = a;
+            sumsq += (double)a * (double)a;
+            fwrite(&v, sizeof(xmedia_s16), 1, fout);
+            mono_cnt++;
+        }
+        total += got;
+    }
+    fclose(fin);
+    fclose(fout);
+    free(buf);
+
+    {
+        double rms = (mono_cnt > 0) ? sqrt(sumsq / (double)mono_cnt) : 0.0;
+        double rate = (g_user_input_args.sample_rate > 0) ? (double)g_user_input_args.sample_rate : 16000.0;
+        SAMPLE_AUDIO_DBG("\n================ 录音自检 ================\n");
+        SAMPLE_AUDIO_DBG("单声道    : %s (声道0=麦克风, %u 样本, %.1f s)\n",
+                         infile, (unsigned)mono_cnt, mono_cnt / rate);
+        SAMPLE_AUDIO_DBG("原始多通道: %s (%ld bytes, %u 通道)\n", stereo_name, fsize, (unsigned)stride);
+        SAMPLE_AUDIO_DBG("峰值     : %d / 32767 (%.1f%%)\n", peak, peak * 100.0 / 32767.0);
+        SAMPLE_AUDIO_DBG("RMS      : %.0f (%.1f dBFS)\n", rms,
+                         (rms > 0) ? 20.0 * log10(rms / 32768.0) : -120.0);
+        if (mono_cnt == 0) {
+            SAMPLE_AUDIO_DBG("判定     : 没有录到数据\n");
+        } else if (peak <= 8) {
+            SAMPLE_AUDIO_DBG("判定     : *** 数字静音 *** 麦克风无信号\n");
+            SAMPLE_AUDIO_DBG("           检查: ① J20 插的是两脚驻极体麦克风 ② 换插方向\n");
+            SAMPLE_AUDIO_DBG("           ③ J20 pin2(偏置点) 对GND 应有约2V\n");
+        } else if (peak >= 32000) {
+            SAMPLE_AUDIO_DBG("判定     : 有信号但已削波(建议录时用 'sa 10' 降低增益)\n");
+        } else if (peak < 1000) {
+            SAMPLE_AUDIO_DBG("判定     : 有信号但电平偏低(可录时用 'sa 20' 提增益)\n");
+        } else {
+            SAMPLE_AUDIO_DBG("判定     : 有信号 OK\n");
+        }
+        SAMPLE_AUDIO_DBG("===========================================\n");
+    }
 }
 
 static xmedia_s32 sample_init_audio()
@@ -558,6 +685,26 @@ xmedia_s32 sample_audio_ai(xmedia_void)
         } else if (input_cmd[0] == 'g' && input_cmd[1] == 'a') {
             ret = sample_comm_ai_set_dev_param(&g_ai_config, AI_PARAM_GET_CODEC_ADC_GAIN, (xmedia_void*)&val);
             SAMPLE_AUDIO_DBG("\nGet adc gain %d return 0x%x\n", val, ret);
+        } else if (input_cmd[0] == 's' && input_cmd[1] == 'm') {
+            xmedia_bool mute = atoi(input_cmd + 2);
+            ret = sample_comm_ai_set_dev_param(&g_ai_config, AI_PARAM_SET_CODEC_MUTE, (xmedia_void*)&mute);
+            SAMPLE_AUDIO_DBG("\nSet adc codec mute(%d) return 0x%x\n", mute, ret);
+        } else if (input_cmd[0] == 's' && input_cmd[1] == 'i') {
+            val = atoi(input_cmd + 2);
+            ret = sample_comm_ai_set_dev_param(&g_ai_config, AI_PARAM_SET_CODEC_MIC_GAIN, (xmedia_void*)&val);
+            SAMPLE_AUDIO_DBG("\nSet mic gain %d return 0x%x\n", val, ret);
+        } else if (input_cmd[0] == 's' && input_cmd[1] == 'l') {
+            val = atoi(input_cmd + 2);
+            ret = sample_comm_ai_set_dev_param(&g_ai_config, AI_PARAM_SET_CODEC_ADC_LEFT_BOOST_GAIN, (xmedia_void*)&val);
+            SAMPLE_AUDIO_DBG("\nSet adc left boost %d return 0x%x\n", val, ret);
+        } else if (input_cmd[0] == 's' && input_cmd[1] == 'r') {
+            val = atoi(input_cmd + 2);
+            ret = sample_comm_ai_set_dev_param(&g_ai_config, AI_PARAM_SET_CODEC_ADC_RIGHT_BOOST_GAIN, (xmedia_void*)&val);
+            SAMPLE_AUDIO_DBG("\nSet adc right boost %d return 0x%x\n", val, ret);
+        } else if (input_cmd[0] == 's' && input_cmd[1] == 'd') {
+            val = atoi(input_cmd + 2);
+            ret = sample_comm_ai_set_dev_param(&g_ai_config, AI_PARAM_SET_CODEC_ADC_LEFT_DIGAL_GAIN, (xmedia_void*)&val);
+            SAMPLE_AUDIO_DBG("\nSet adc left digital %d return 0x%x\n", val, ret);
 
         } else if (input_cmd[0] == 's' && input_cmd[1] == 'e') {
             g_ai_config.source = AI_EC_SOURCE_AO_DAC0;
@@ -604,22 +751,35 @@ ERR_START_AO:
 ERR_START_AI:
 ERR_INIT_AUDIO:
     sample_deinit_audio();
+
+    /* 录完做后处理：抽左声道 + 电平自检（仅文件输出且内部按 2 通道采集时） */
+    if ((g_user_input_args.send_object == 0) && g_extract_left &&
+        (g_user_input_args.output_fd[0] != NULL)) {
+        fclose(g_user_input_args.output_fd[0]);
+        g_user_input_args.output_fd[0] = NULL;
+        postprocess_extract_left(g_user_input_args.output_file_name);
+    }
     return ret;
 }
 
 static xmedia_void user_args_usage(user_input_args* args)
 {
-    SAMPLE_AUDIO_DBG("usage: %s [dev] [send_object] [binder_mode] [samplerate] [usr_samplerate] [channels] [workmode] [outfile/send_object_dev] [vqe_type/share_mode]\n", args->sample);
+    SAMPLE_AUDIO_DBG("usage: %s [dev] [send_object] [binder_mode] [samplerate] [usr_samplerate] [channels] [workmode] [outfile/send_object_dev] [vqe_type/share_mode] [input_mode]\n", args->sample);
     SAMPLE_AUDIO_DBG("dev: dev id\n");
     SAMPLE_AUDIO_DBG("send_object: 0:not send data and save ai file, 1:ai send data to aenc, 2:ai send data to ao\n");
     SAMPLE_AUDIO_DBG("binder_mode: use binder mode\n");
     SAMPLE_AUDIO_DBG("samplerate: dev samplerate\n");
     SAMPLE_AUDIO_DBG("usr_samplerate: ai user data samplerate\n");
-    SAMPLE_AUDIO_DBG("channels: dev chn cnt\n");
+    SAMPLE_AUDIO_DBG("channels: dev chn cnt(1/2). ADC(麦克风)路径下会自动按2通道采集并抽声道0, 此参数填什么都行\n");
     SAMPLE_AUDIO_DBG("workmode: mono:0, queue:1\n");
     SAMPLE_AUDIO_DBG("outfile/send_object_dev: ai out file or aenc encoder out file(.pcm/.g711a/.g711u/.g726/.aac/.mp3/.adpcm) or ao dev\n");
     SAMPLE_AUDIO_DBG("vqe_type/share_mode: 0: not open vqe, 1: open vqe v1, 2: open vqe v2, 3: open vqe v1 and detect, 4: open vqe detect, 5: open share mode, 6: open vqe v3\n");
+    SAMPLE_AUDIO_DBG("input_mode(可选): 0:默认, 1:single-ended, 2:differential (模拟输入模式)\n");
 
+    SAMPLE_AUDIO_DBG("常用(PICO 板录音一条命令):\n");
+    SAMPLE_AUDIO_DBG("    %s 0 0 0 16000 16000 1 1 out.pcm 0\n", args->sample);
+    SAMPLE_AUDIO_DBG("    → 录完 out.pcm 即为单声道麦克风数据(可直接给 sample_audio_ao 播)\n");
+    SAMPLE_AUDIO_DBG("    → 原始多通道保留在 out.pcm_st.pcm, 并打印电平自检报告\n");
     SAMPLE_AUDIO_DBG("examples:\n");
     SAMPLE_AUDIO_DBG("    %s 0 1 1 8000 8000 1 1 out.g711a 1\n", args->sample);
     SAMPLE_AUDIO_DBG("    %s 0 2 1 8000 8000 1 1    0      1\n", args->sample);
@@ -639,7 +799,7 @@ static xmedia_s32 user_args_init(int argc, char* argv[], user_input_args* user_i
         return XMEDIA_FAILURE;
     }
 
-    if (argc != 10) {
+    if (argc != 10 && argc != 11) {
         printf("Invalid argc:%d\n", argc);
         user_args_usage(user_in_args);
         return XMEDIA_FAILURE;
